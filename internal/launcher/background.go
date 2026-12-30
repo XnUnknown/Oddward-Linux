@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package launcher
+
+import (
+	"context"
+	"image"
+	"log"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/video"
+
+	"github.com/nerv-base/Oddward/internal/launcher/state"
+)
+
+// BackgroundAssets is the official artwork already available on disk.
+type BackgroundAssets struct {
+	Video  []byte
+	Poster image.Image
+}
+
+// BackgroundRefresh carries only the assets a refresh replaced.
+type BackgroundRefresh struct {
+	Assets        BackgroundAssets
+	VideoChanged  bool
+	PosterChanged bool
+}
+
+// BackgroundSource reads cached artwork without touching the UI thread and
+// checks the official manifest separately.
+type BackgroundSource interface {
+	Cached() (BackgroundAssets, error)
+	Refresh(context.Context) (BackgroundRefresh, error)
+}
+
+type backgroundResult struct {
+	source BackgroundSource
+	assets BackgroundAssets
+	tone   style.Color
+	err    error
+	final  bool
+}
+
+// stagedBackgroundSource is an optional optimization implemented by the
+// production background backend so the small poster preview paints immediately
+// without waiting for a multi-tens-of-MiB video read.
+type stagedBackgroundSource interface {
+	CachedPoster() (image.Image, error)
+	CachedVideo() []byte
+}
+
+// 官方源可独立刷新海报。电台和静态模式无需读取、校验或下载视频。
+type posterRefreshSource interface {
+	RefreshPoster(context.Context) (BackgroundRefresh, error)
+}
+
+func (s *Shell) resetBackgroundLoad() {
+	if s.backgroundCancel != nil {
+		s.backgroundCancel()
+	}
+	s.backgroundCancel = nil
+	s.deferredVideo = nil
+	s.backgroundOut = nil
+}
+
+func (s *Shell) wantsBackgroundVideo() bool {
+	return !s.rx.suspended && s.backgroundVisible() && s.Model.Motion && s.motion()
+}
+
+func (s *Shell) startBackgroundLoad(source BackgroundSource, video bool) {
+	s.resetBackgroundLoad()
+	if !video {
+		s.deferredVideo = source
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.backgroundCancel = cancel
+	out := make(chan backgroundResult, 3)
+	s.backgroundOut = out
+	wake := s.wake
+	go func() {
+		// 最多发送缓存海报、缓存视频和一次刷新。旧请求使用独立通道，切换后不会覆盖新结果。
+		send := func(assets BackgroundAssets, err error, final bool) {
+			if !video {
+				assets.Video = nil
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			out <- backgroundResult{source: source, assets: assets, tone: artworkAccent(assets.Poster), err: err, final: final}
+			wake()
+		}
+		if staged, ok := source.(stagedBackgroundSource); ok {
+			poster, err := staged.CachedPoster()
+			if poster != nil || err != nil {
+				send(BackgroundAssets{Poster: poster}, err, false)
+			}
+			if video && ctx.Err() == nil {
+				if data := staged.CachedVideo(); len(data) > 0 {
+					send(BackgroundAssets{Video: data}, nil, false)
+				}
+			}
+		} else {
+			cached, err := source.Cached()
+			send(cached, err, false)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var update BackgroundRefresh
+		var err error
+		if refresh, ok := source.(posterRefreshSource); ok && !video {
+			update, err = refresh.RefreshPoster(ctx)
+		} else {
+			update, err = source.Refresh(ctx)
+		}
+		if !update.PosterChanged {
+			update.Assets.Poster = nil
+		}
+		if !update.VideoChanged {
+			update.Assets.Video = nil
+		}
+		send(update.Assets, err, true)
+	}()
+}
+
+func (s *Shell) syncBackground() {
+	if s.ctx.Err() != nil || s.Model.Closed {
+		return
+	}
+	if s.BackgroundSource != nil {
+		s.startBackgroundLoad(s.BackgroundSource, s.wantsBackgroundVideo())
+		s.BackgroundSource = nil
+	} else if s.deferredVideo != nil && s.wantsBackgroundVideo() {
+		// 首次切换立即读缓存，无需等待之前的海报联网请求完成。
+		s.startBackgroundLoad(s.deferredVideo, true)
+		if s.Model.Media == state.MediaUnavailable {
+			s.Dispatch(state.Event{Kind: state.MediaRetry})
+		}
+	}
+	for {
+		select {
+		case result := <-s.backgroundOut:
+			if result.final {
+				s.backgroundCancel()
+				s.backgroundCancel = nil
+				s.backgroundOut = nil
+			}
+			if s.Model.CustomBackground {
+				continue
+			}
+			if result.err != nil {
+				log.Printf("official background: %v", result.err)
+			}
+			if result.assets.Poster != nil {
+				s.Poster = ui.NewBitmap(result.assets.Poster)
+				if result.tone.A != 0 {
+					s.Accent = result.tone
+				}
+				s.markDirty(dirtyAll)
+			}
+			if len(result.assets.Video) > 0 {
+				if !s.wantsBackgroundVideo() {
+					// 请求期间若切回电台或隐藏，只保留来源，后续按需重读已验证缓存。
+					s.deferredVideo = result.source
+					continue
+				}
+				s.deferredVideo = nil
+				s.openBackgroundVideo(result.assets.Video)
+				s.markDirty(dirtyStage)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// applyCustomStaticBackgroundWithTone switches the live launcher backdrop to a
+// validated gallery photo and updates the derived accent color on the UI thread.
+func (s *Shell) applyCustomStaticBackgroundWithTone(img image.Image, tone style.Color) {
+	if img == nil {
+		return
+	}
+	if s.Player != nil {
+		s.Player.Close()
+		s.Player = nil
+	}
+	if s.nextPlayer != nil {
+		s.nextPlayer.Close()
+		s.nextPlayer = nil
+	}
+	s.resetBackgroundLoad()
+	s.BackgroundSource = nil
+	s.Poster = ui.NewBitmap(img)
+	if tone.A != 0 {
+		s.Accent = tone
+	}
+	if !s.Model.MediaPreview {
+		s.Dispatch(state.Event{Kind: state.MediaFailed})
+	}
+	s.Dispatch(state.Event{Kind: state.GalleryCustomBackgroundLoaded, Enabled: true})
+}
+
+// restoreOfficialBackground clears a custom gallery background and restarts the
+// official background source live without requiring a launcher restart.
+func (s *Shell) restoreOfficialBackground() {
+	s.Dispatch(state.Event{Kind: state.GalleryCustomBackgroundLoaded, Enabled: false})
+	if s.NewBackgroundSource != nil {
+		s.BackgroundSource = s.NewBackgroundSource()
+		if !s.Model.MediaPreview {
+			s.Dispatch(state.Event{Kind: state.MediaRetry})
+		}
+		return
+	}
+	s.Poster = nil
+	s.Accent = style.Color{}
+	s.markDirty(dirtyAll)
+}
+
+func artworkAccent(poster image.Image) style.Color {
+	if poster == nil {
+		return style.Color{}
+	}
+	tone, _ := ArtAccent(poster)
+	return tone
+}
+
+// openBackgroundVideo queues a replacement player. The new player must be
+// mounted before it can produce its first frame, so the old one stays visible
+// until tick observes Ready; only then is it closed.
+func (s *Shell) openBackgroundVideo(data []byte) {
+	player, err := video.OpenData(data)
+	if err != nil {
+		log.Printf("official background video unavailable: %v", err)
+		return
+	}
+	player.SetLoop(true).SetMuted(true)
+	if s.Player == nil {
+		s.Player = player
+		if !s.Model.MediaPreview && s.Model.Media == state.MediaUnavailable {
+			s.Dispatch(state.Event{Kind: state.MediaRetry})
+		}
+		return
+	}
+	if s.nextPlayer != nil {
+		s.nextPlayer.Close()
+	}
+	s.nextPlayer = player
+	s.rescheduleTimers()
+}

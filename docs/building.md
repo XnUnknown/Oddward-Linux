@@ -1,0 +1,172 @@
+# 构建与发布
+
+## 环境
+
+- Windows 10/11 x64、PowerShell 7。
+- Go **1.27.3 windows/amd64**。
+- 创建安装器时还需要 Inno Setup 6。本机请自行安装，或通过 `ODDWARD_ISCC` 指定 `ISCC.exe`；`scripts/install-inno.ps1` 会查找已有安装，仅在 CI 环境允许自动安装。
+
+从 [Go 官方下载页](https://go.dev/dl/) 获取工具链并核对官方校验值。可以安装到 PATH，也可以将压缩包解压到项目的 `.tools/go1.27.3`，使 Go 位于 `.tools/go1.27.3/go/bin/go.exe`。
+
+`scripts/go.ps1` 优先使用项目内工具链，否则使用 PATH 中的同版本 Go。脚本固定 `windows/amd64`、默认关闭 cgo，并禁止隐式切换工具链；仅 `test -race` 为竞态检测启用 cgo，需安装兼容的 MinGW-w64 编译器。环境设置只对当前调用生效。
+
+## 开发构建
+
+在项目根目录执行：
+
+```powershell
+pwsh -File scripts/go.ps1 mod download
+pwsh -File scripts/build-launcher.ps1
+.\artifacts\native-launcher\oddward.exe
+```
+
+默认构建脚本会：
+
+1. 使用 `mygo_noinspector` 标签构建纯 Go + MyGo Native UI Windows GUI 程序（内置 `--cnlogin-ui` 隔离登录窗口与欢迎横幅角色）。
+2. 将许可证与第三方声明一同放入输出目录。
+
+可以通过 `-Output` 指定目标文件。分发时保留输出目录中的许可证文件，不要只拿走可执行文件。
+
+```powershell
+pwsh -File scripts/build-launcher.ps1 -Output artifacts/local/Oddward.exe
+```
+
+不传 `-Version` 的产物为开发构建，不检查更新。
+
+## Linux 构建与运行
+
+### 便携包
+
+Linux CI 的 `package` 作业和本地打包共用 `scripts/build-linux.sh`。在 Ubuntu 24.04 x86_64 上准备 Go 1.27.3、PowerShell 7、curl、dpkg、patchelf、squashfs-tools 和常用 GNU 命令行工具。脚本使用 `CGO_ENABLED=0` 和 `mygo_noinspector` 构建一次 Linux 主程序及 Windows 登录助手，下载并验证锁定的 GTK 运行库和 AppImage 运行时。
+
+```bash
+version=0.0.0-local
+bash scripts/build-linux.sh "$version"
+cd "artifacts/linux/$version"
+sha256sum -c SHA256SUMS.txt
+chmod +x "Oddward-$version-x86_64.AppImage"
+./Oddward-"$version"-x86_64.AppImage
+```
+
+Linux CI 使用 `0.0.0-ci.g<检出提交前 12 位>`，将两个包及 `SHA256SUMS.txt` 作为 Actions 构件保留 14 天。普通用户可直接运行 AppImage。没有可用的 FUSE 时，添加 `--appimage-extract-and-run`，或用 `tar -xzf "oddward-$version-linux-amd64.tar.gz"` 解压后运行 `"./oddward-$version/bin/oddward"`。
+
+两种格式都内置 GTK 4、GLib、Pango 和 Cairo。启动器优先使用系统 GTK 4.14 及以上版本。仅缺 GTK 时，优先让包内 GTK 和系统 GStreamer 共用兼容的系统 GLib。组合不可用时回退到包内运行库，无需设置 `LD_LIBRARY_PATH`。主机仍需 glibc ≥ 2.38、X11 和 Wayland 客户端库、Fontconfig、Vulkan 加载器及可用的图形会话。
+
+动态背景使用系统 GStreamer。播放 MP4 需要 `qtdemux` 解封装插件和对应的视频解码器。可用 `gst-inspect-1.0 qtdemux` 检查插件。Ubuntu 由 `gstreamer1.0-plugins-good` 提供，Arch / CachyOS 由 `gst-plugins-good` 提供。
+
+AppImage 挂载点内的 `usr/` 与 tar 包的 `oddward-<版本>/` 共用以下布局，AppImage 另带运行时许可。
+
+```text
+bin/oddward
+lib/oddward/cnhelper.exe
+lib/oddward/gtk/
+share/applications/
+share/icons/
+share/licenses/
+```
+
+在仓库根目录以普通用户执行 `xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash scripts/verify-linux.sh "$version"` 可校验文件与实际窗口。需要 patchelf、Xvfb、xauth、xdotool、dbus-daemon、file 和 desktop-file-utils。脚本使用临时目录和内存账号后端，检查 ELF 依赖及进程实际加载的库，依次验证 tar 包、AppImage 解包运行及可用时的 FUSE 挂载运行。
+
+CI 在独立挂载和网络命名空间内离线测试三种环境。第二个参数 `system` 检查系统 GTK 与 GLib，`mixed` 检查屏蔽 GTK 后的包内 GTK 与系统 GLib，`bundled` 检查同时屏蔽 GTK 和 `libselinux.so.1` 后的包内运行库。前两组还用 GStreamer 合成 MP4，经经典主题缓存加载并核实解码帧，需要 `gstreamer1.0-tools`、`gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good` 和 `gstreamer1.0-libav`。Ubuntu 测试工具单独使用一份 libselinux，启动 Oddward 前清除 `LD_LIBRARY_PATH`。游戏启动和登录另需实机验证。
+
+### 开发构建
+
+仅编译二进制时，运行环境需自行提供 GTK 4：
+
+```bash
+export PATH=/path/to/go1.27.3/bin:$PATH
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o oddward-linux ./cmd/launcher
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-H=windowsgui" -o cnhelper.exe ./cmd/cnhelper
+```
+
+Linux 运行时需要本机已有可用的 Proton（Steam `steamapps/common`、`compatibilitytools.d` 中的 Proton/DW-Proton，或在「启动器设置 → Proton」中手动选择）；Oddward 不自动下载或安装 Proton。程序自动创建默认 Prefix `$XDG_DATA_HOME/oddward/prefix/nte` 和默认游戏目录 `~/Games/NevernessToEverness`，无需手动创建目录。已有 Faugus 或 Prefix 内游戏仍按 `drive_c`/`dosdevices` 推断原 Prefix。
+
+`cnhelper.exe` 是运行在 Proton 内的 Windows 登录助手，Linux 发行包必须随 Oddward 一起分发。启动器按以下顺序自动查找：`proton.json` 的 `helperPath`/`--helper`、启动器同目录、`lib/oddward/cnhelper.exe`、`libexec/oddward/cnhelper.exe`、`share/oddward/cnhelper.exe`、`$XDG_DATA_HOME/oddward/cnhelper.exe`。
+
+开发构建只需把 `cnhelper.exe` 与 `oddward-linux` 放在同一目录。游戏目录可位于 Prefix 外，使用的 Bridge 指针写成 Wine `Z:\...` 路径；不要手动把 `GameLauncher.config` 改回 Linux 绝对路径。
+
+Linux 默认目录：
+
+- 游戏：`~/Games/NevernessToEverness`
+- Prefix：`$XDG_DATA_HOME/oddward/prefix/nte`
+- 配置：`$XDG_CONFIG_HOME/oddward`
+- 数据：`$XDG_DATA_HOME/oddward`
+- 缓存：`$XDG_CACHE_HOME/oddward/cache`
+
+下载限速是全局预算（所有连接合计），0 表示不限；保存后当前任务会在约 1 秒内应用新限速。默认并行参数为 4 个文件 × 每文件 4 个连接。
+
+## 统计与反馈
+
+发行脚本 `scripts/build-release.ps1` 默认将公开接收地址 `https://api.oddward.org` 写入版本化启动器。自建发行包可通过 `-TelemetryURL` 指定其他 HTTPS 接收地址，或传入空字符串关闭接入。独立运行 `scripts/build-launcher.ps1` 时默认关闭接入，验证带问候弹窗和问题上报的构建需同时传入版本和地址。
+
+```powershell
+pwsh -File scripts/build-launcher.ps1 -Version 0.5.2-cloud.4 -TelemetryURL https://api.oddward.org
+```
+
+## 应用图标
+
+原创品牌资源位于 `internal/branding`。PNG 用于原生窗口，单色 SVG/PNG 用于界面，ICO 包含 16–256 像素的九个尺寸，供 EXE、登录助手和安装器使用。
+
+修改 ICO 后运行：
+
+```powershell
+pwsh -File scripts/update-icons.ps1
+```
+
+脚本固定使用 MIT 许可的 [`github.com/akavel/rsrc` `v0.10.2`](https://github.com/akavel/rsrc/tree/v0.10.2)，更新两个入口中的 `icon_windows_amd64.syso`。将源图与生成资源一同提交；普通 Go 构建会自动链接这些资源，无需额外安装生成器。此工具仅在图标更新时运行，不是运行时依赖。
+
+## 常规检查
+
+```powershell
+pwsh -File scripts/go.ps1 test -count=1 ./...
+pwsh -File scripts/go.ps1 vet ./...
+pwsh -File scripts/go.ps1 mod tidy -diff
+```
+
+窗口回归需要可交互的 Windows 桌面；CI 的无游戏构建不能替代真实游戏环境检查。
+
+## 本地数据
+
+开发构建运行时把结构化数据写进 `%LOCALAPPDATA%\Oddward\oddward.db`，账号目录、抽卡镜像、下载缓存等文件仍在同一目录下。`-data-dir` 可以把整套数据放到另一个目录，用于隔离验证：该目录会得到自己的数据库与迁移路径，与默认用户数据互不影响。
+
+旧版本的 JSON 首次启动时自动导入，原文件保留为镜像；回退到旧版本后再次升级会先收敛这些镜像。想在没有旧数据的环境里演练迁移，把旧文件放进一个空的数据目录，再带 `-data-dir` 启动即可。数据库本身可以删掉重建：下次启动会把镜像文件重新导入，缓存类记录按磁盘文件重新收养；不要同时删除这些镜像文件。
+
+## 发行包
+
+安装后的布局由启动桩和版本目录组成：
+
+```text
+Oddward/
+  Oddward.exe
+  app-X.Y.Z/
+    .ready
+    oddward-launcher.exe
+    release-notes.md
+    licenses/
+```
+
+安装器完成安装时写入 `.ready`，启动桩只接受带该标记的版本目录。
+
+只准备安装器输入的暂存目录：
+
+```powershell
+pwsh -File scripts/build-release.ps1 -Version 0.1.0 -Unsigned -NoInstaller
+```
+
+此命令生成 `stage/`，不签名、不编译安装器，`publish/` 为空。暂存目录没有 `.ready`，其中的启动桩不能直接启动该版本；本地运行请使用前面的独立开发构建。
+
+正式更新包要求 `internal/buildinfo.UpdatePublicKey` 已配置公钥，签名私钥通过 `ODDWARD_UPDATE_KEY` 提供。私钥不放入源码、构建输出或日志。密钥初始化脚本为 `scripts/new-update-key.ps1`，应仅由维护者在受控环境中运行并保留离线备份。
+
+```powershell
+pwsh -File scripts/build-release.ps1 -Version X.Y.Z
+```
+
+输出在 `artifacts/release/X.Y.Z/`。发行内容包含 GPL 许可证和第三方声明；发布二进制时还需提供对应源码。
+
+[Release 工作流](../.github/workflows/release.yml)由新建的 `vX.Y.Z` 标签触发，从源码构建并创建草稿 Release。维护者检查后再手动发布。需要重建同版本时，维护者可手动运行该工作流，从选定的提交构建、签名并下载 Actions 产物，再核对校验值和对应源码。手动运行只生成待审核的产物。
+
+## 自更新
+
+只有安装布局中的正式版本，且编译时配置了更新公钥，才启用自更新。更新先验证签名和逐文件哈希，再切换版本目录；启动失败时可回退。开发构建或缺少公钥时不会接受更新。
+
+当前更新源为 [nerv-base/Oddward Releases](https://github.com/nerv-base/Oddward/releases)。GitHub 镜像只改变传输地址，不跳过签名或哈希校验。

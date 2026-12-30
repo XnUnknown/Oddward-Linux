@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//go:build windows
+
+package session
+
+import (
+	"context"
+	"sync"
+
+	"github.com/nerv-base/Oddward/internal/cnlogin/cnproto"
+	"github.com/nerv-base/Oddward/internal/cnlogin/laohu"
+	"github.com/nerv-base/Oddward/internal/cnlogin/launch"
+	"github.com/nerv-base/Oddward/internal/cnlogin/sdkhost"
+)
+
+// installedVersion reports the game version read from the install metadata, or
+// the launcher version when that optional metadata is absent. The login
+// service only accepts two-to-four-part numeric versions.
+func (p *Plan) installedVersion() string {
+	if version := p.info.InstalledVersion; version != "" {
+		return version
+	}
+	version, err := launch.NormalizeVersion(p.cfg.LauncherVersion)
+	if err != nil {
+		return "0.0.0.0"
+	}
+	return version
+}
+
+// osVersion reports the operating system to the login service.
+func (p *Plan) osVersion() string {
+	if p.cfg.OSVersion != "" {
+		return p.cfg.OSVersion
+	}
+	return "Microsoft Windows NT 10.0"
+}
+
+// hostAdapter adapts *sdkhost.Host to the Host seam and converts its events.
+type hostAdapter struct {
+	host   *sdkhost.Host
+	events chan HostEvent
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newHostAdapter(host *sdkhost.Host) *hostAdapter {
+	a := &hostAdapter{host: host, events: make(chan HostEvent), done: make(chan struct{})}
+	go a.forward()
+	return a
+}
+
+func (a *hostAdapter) forward() {
+	defer close(a.events)
+	for event := range a.host.Events() {
+		out := HostEvent{
+			Kind:       hostKind(event.Kind),
+			Query:      event.Query,
+			OpenURL:    event.OpenURL,
+			Payload:    event.Payload,
+			WebControl: event.WebControl,
+			JSResponse: event.JSResponse,
+			Err:        event.Err,
+		}
+		if event.Registration != nil {
+			tail, err := event.Registration.AppKeyTail()
+			var preLogin [16]byte
+			if err == nil {
+				preLogin, err = event.Registration.PreLoginKey()
+			}
+			event.Registration.Zero()
+			if err != nil {
+				out = HostEvent{Kind: HostFailure, Err: err}
+			} else {
+				out.Key = laohu.NewDerivedAppKey(tail, preLogin)
+				out.ConfigKey = tail
+			}
+		}
+		select {
+		case a.events <- out:
+		case <-a.done:
+			out.OpenURL.Zero()
+			clear(out.Payload)
+			out.WebControl.Zero()
+			out.JSResponse.Zero()
+			return
+		}
+	}
+}
+
+func hostKind(kind sdkhost.EventKind) HostEventKind {
+	switch kind {
+	case sdkhost.EventRegistration:
+		return HostRegistered
+	case sdkhost.EventQuery:
+		return HostQuery
+	case sdkhost.EventOpenURL:
+		return HostOpenURL
+	case sdkhost.EventGamesUserInfo:
+		return HostGamesUserInfo
+	case sdkhost.EventActivitySetup:
+		return HostActivitySetup
+	case sdkhost.EventWebViewControl:
+		return HostWebViewControl
+	case sdkhost.EventJSResponse:
+		return HostJSResponse
+	case sdkhost.EventLoginRequested:
+		return HostLoginRequested
+	case sdkhost.EventLogout:
+		return HostLogout
+	default:
+		return HostFailure
+	}
+}
+
+func (a *hostAdapter) PipeName() string { return a.host.PipeName() }
+
+func (a *hostAdapter) BindGame(pid uint32, createdAt uint64) error {
+	return a.host.BindGame(pid, createdAt)
+}
+
+func (a *hostAdapter) Events() <-chan HostEvent { return a.events }
+
+func (a *hostAdapter) SendLogin(ctx context.Context, id cnproto.LoginIdentity) error {
+	return a.host.SendLogin(ctx, id)
+}
+
+func (a *hostAdapter) Reply(ctx context.Context, reply cnproto.PreLoginReply) error {
+	return a.host.Reply(ctx, reply)
+}
+
+func (a *hostAdapter) SendWebViewOpened(ctx context.Context, identifier string) error {
+	return a.host.SendWebViewOpened(ctx, identifier)
+}
+
+func (a *hostAdapter) SendWebViewClosed(ctx context.Context, identifier string) error {
+	return a.host.SendWebViewClosed(ctx, identifier)
+}
+
+func (a *hostAdapter) SendJSCallGame(ctx context.Context, callbackID uint32, identifier, handlerName string, data []byte) error {
+	return a.host.SendJSCallGame(ctx, callbackID, identifier, handlerName, data)
+}
+
+func (a *hostAdapter) SendNativeToJSResp(ctx context.Context, seqID uint32, identifier, handlerName string, data []byte) error {
+	return a.host.SendNativeToJSResp(ctx, seqID, identifier, handlerName, data)
+}
+
+func (a *hostAdapter) CompleteLoginRequest() { a.host.CompleteLoginRequest() }
+
+func (a *hostAdapter) Close() error {
+	a.once.Do(func() { close(a.done) })
+	return a.host.Close()
+}
